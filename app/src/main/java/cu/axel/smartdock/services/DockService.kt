@@ -2011,4 +2011,601 @@ class DockService : AccessibilityService(), OnSharedPreferenceChangeListener, On
         val apps = AppUtils.getPinnedApps(context, AppUtils.PINNED_LIST)
         toggleFavorites(apps.isNotEmpty())
         val menuFullscreen = sharedPreferences.getBoolean("app_menu_fullscreen", false)
-        val phoneLayout = sharedPreferences.getInt("dock_layout", -1) ==
+        val phoneLayout = sharedPreferences.getInt("dock_layout", -1) == 0
+        favoritesGv.adapter =
+            AppAdapter(context, apps, this, menuFullscreen && !phoneLayout, iconPackUtils)
+    }
+
+    fun takeScreenshot() {
+        performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+    }
+
+    private fun lockScreen() {
+        performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+    }
+
+    private fun updateHandlePositionValues() {
+        val position = sharedPreferences.getString("handle_position", "start")
+        handleLayoutParams.gravity =
+            Gravity.BOTTOM or if (position == "start") Gravity.START else Gravity.END
+        if (position == "end") {
+            dockHandle!!.setBackgroundResource(R.drawable.dock_handle_bg_end)
+            dockHandle!!.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                R.drawable.ic_expand_left,
+                0,
+                0,
+                0
+            )
+        } else {
+            dockHandle!!.setBackgroundResource(R.drawable.dock_handle_bg_start)
+            dockHandle!!.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                R.drawable.ic_expand_right,
+                0,
+                0,
+                0
+            )
+        }
+    }
+
+    private fun updateHandlePosition() {
+        updateHandlePositionValues()
+        windowManager.updateViewLayout(dockHandle, handleLayoutParams)
+    }
+
+    private fun updateDockBackgroundColor() {
+        ColorUtils.applyMainColor(context, sharedPreferences, dockLayout)
+        if (sharedPreferences.getBoolean("override_dock_background_alpha", false))
+            applyDockAlpha()
+    }
+
+    private fun applyDockAlpha() {
+        val alpha = sharedPreferences.getInt("dock_background_alpha", 255)
+        dockLayout.background.alpha = alpha
+    }
+
+    override fun onTouch(view: View, motionEvent: MotionEvent): Boolean {
+        gestureDetector.onTouchEvent(motionEvent)
+        return false
+    }
+
+    override fun onDestroy() {
+        //TODO: Unregister all receivers
+        sharedPreferences.unregisterOnSharedPreferenceChangeListener(this)
+        if (::batteryReceiver.isInitialized)
+            unregisterReceiver(batteryReceiver)
+        if (::soundEventsReceiver.isInitialized)
+            unregisterReceiver(soundEventsReceiver)
+        if (::displayListener.isInitialized && ::displayManager.isInitialized)
+            displayManager.unregisterDisplayListener(displayListener)
+        connectivityManager.unregisterNetworkCallback(wifiNetworkCallback)
+        removeAllViews()
+        unbindService(notificationServiceConnection)
+        super.onDestroy()
+    }
+
+    fun performNavAction(key: String) {
+        val action = sharedPreferences.getString("${key}_long_action", "none")
+        when (action) {
+            NAV_LONG_ACTIONS[0] -> return
+            NAV_LONG_ACTIONS[1] -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+            NAV_LONG_ACTIONS[2] -> launchAssistant()
+            NAV_LONG_ACTIONS[3] -> lockScreen()
+            NAV_LONG_ACTIONS[4] -> performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+        }
+    }
+
+    private fun createViews() {
+        context = DeviceUtils.getDisplayContext(this, preferSecondaryDisplay)
+        windowManager = context.getSystemService(WINDOW_SERVICE) as WindowManager
+        orientation = context.resources.configuration.orientation
+        orientationValue =
+            if (orientation == Configuration.ORIENTATION_PORTRAIT) "" else "_landscape"
+
+        createDock()
+        createHotCorners()
+        createAppMenu()
+        notificationLayout = NotificationLayout(
+            context,
+            sharedPreferences,
+            object : NotificationLayout.NotificationCancelListener {
+                override fun onNotificationCancel(key: String) {
+                    notificationBridge?.mCancelNotification(key)
+                }
+            })
+        windowManager.addView(
+            notificationLayout!!.notificationLayout,
+            notificationLayout!!.notificationLayoutParams
+        )
+        applyTheme()
+    }
+
+    private fun createDock() {
+        dock = LayoutInflater.from(
+            androidx.appcompat.view.ContextThemeWrapper(
+                context,
+                R.style.AppTheme_Dock
+            )
+        ).inflate(R.layout.dock, null) as HoverInterceptorLayout
+
+        dockLayout = dock!!.findViewById(R.id.dock_layout)
+        dockHandle = LayoutInflater.from(context).inflate(R.layout.dock_handle, null) as Button
+        appsBtn = dock!!.findViewById(R.id.apps_btn)
+        tasksGv = dock!!.findViewById(R.id.apps_lv)
+        val layoutManager = LinearLayoutManager(context, LinearLayoutManager.HORIZONTAL, false)
+        tasksGv.layoutManager = layoutManager
+        backBtn = dock!!.findViewById(R.id.back_btn)
+        homeBtn = dock!!.findViewById(R.id.home_btn)
+        recentBtn = dock!!.findViewById(R.id.recents_btn)
+        assistBtn = dock!!.findViewById(R.id.assist_btn)
+        notificationBtn = dock!!.findViewById(R.id.notifications_btn)
+        pinBtn = dock!!.findViewById(R.id.pin_btn)
+        statusArea = dock!!.findViewById(R.id.status_area)
+        bluetoothBtn = dock!!.findViewById(R.id.bluetooth_btn)
+        wifiBtn = dock!!.findViewById(R.id.wifi_btn)
+        volumeBtn = dock!!.findViewById(R.id.volume_btn)
+        batteryBtn = dock!!.findViewById(R.id.battery_btn)
+        dateTv = dock!!.findViewById(R.id.date_btn)
+        dock!!.setOnHoverListener { _, event ->
+            if (event.action == MotionEvent.ACTION_HOVER_ENTER) {
+                if (dockLayout.isGone) showDock()
+            } else if (event.action == MotionEvent.ACTION_HOVER_EXIT) if (dockLayout.isVisible) {
+                hideDock(500)
+            }
+            false
+        }
+        gestureDetector = GestureDetector(context, object : OnSwipeListener() {
+            override fun onSwipe(direction: Direction): Boolean {
+                if (direction == Direction.DOWN) {
+                    if (appMenuVisible) hideAppMenu() else unpinDock()
+                } else if (direction == Direction.LEFT) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+                return true
+            }
+        })
+        dock!!.setOnTouchListener(this)
+        dockLayout.setOnTouchListener(this)
+        dockHandle!!.alpha = sharedPreferences.getString("handle_opacity", "0.5")!!.toFloat()
+        dockHandle!!.setOnClickListener { pinDock() }
+        appsBtn.setOnClickListener { toggleAppMenu() }
+        appsBtn.setOnLongClickListener {
+            launchApp(
+                null, null,
+                Intent(Settings.ACTION_APPLICATION_SETTINGS)
+            )
+            true
+        }
+        assistBtn.setOnClickListener { launchAssistant() }
+
+        backBtn.setOnClickListener { performGlobalAction(GLOBAL_ACTION_BACK) }
+        backBtn.setOnLongClickListener {
+            performNavAction("enable_nav_back")
+            true
+        }
+        homeBtn.setOnClickListener { performGlobalAction(GLOBAL_ACTION_HOME) }
+        homeBtn.setOnLongClickListener {
+            performNavAction("enable_nav_home")
+            true
+        }
+        recentBtn.setOnClickListener { performGlobalAction(GLOBAL_ACTION_RECENTS) }
+        recentBtn.setOnLongClickListener {
+            performNavAction("enable_nav_recents")
+            true
+        }
+
+        notificationBtn.setOnClickListener {
+            if (sharedPreferences.getBoolean("enable_notif_panel", true)) {
+                if (DeviceUtils.isServiceRunning(this, NotificationService::class.java)) {
+                    toggleQuickSettingsPanel()
+                } else {
+                    NotificationPermissionDialog(this, true)
+                }
+            } else performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+        }
+        pinBtn.setOnClickListener { togglePin() }
+        statusArea.setOnClickListener {
+            toggleQuickSettingsPanel(1)
+        }
+        dateTv.setOnClickListener {
+            launchApp(
+                null,
+                sharedPreferences.getString("app_clock", "com.android.deskclock")!!
+            )
+        }
+        dateTv.setOnLongClickListener {
+            launchApp(
+                null, null,
+                Intent(Settings.ACTION_DATE_SETTINGS)
+            )
+            true
+        }
+
+        dockHeight =
+            Utils.dpToPx(context, sharedPreferences.getString("dock_height", "56")!!.toInt())
+        dockLayoutParams =
+            Utils.makeWindowParams(-1, dockHeight, context, preferSecondaryDisplay)
+        dockLayoutParams.screenOrientation =
+            if (sharedPreferences.getBoolean("lock_landscape", false))
+                ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
+
+        updateNavigationBar()
+        updateQuickSettings()
+        updateDockShape()
+        updateMenuIcon()
+        loadPinnedApps()
+        placeRunningApps()
+
+        dockLayoutParams.gravity = Gravity.BOTTOM or Gravity.START
+        windowManager.addView(dock, dockLayoutParams)
+
+        //Dock handle
+        handleLayoutParams = Utils.makeWindowParams(
+            Utils.dpToPx(context, 22), -2, context,
+            preferSecondaryDisplay
+        )
+        updateHandlePositionValues()
+        windowManager.addView(dockHandle, handleLayoutParams)
+    }
+
+    private fun createHotCorners() {
+        topRightCorner = Button(context)
+        topRightCorner!!.setBackgroundResource(R.drawable.corner_background)
+        bottomRightCorner = Button(context)
+        bottomRightCorner!!.setBackgroundResource(R.drawable.corner_background)
+        topRightCorner!!.setOnHoverListener(HotCornersHoverListener("enable_corner_top_right"))
+        bottomRightCorner!!.setOnHoverListener(HotCornersHoverListener("enable_corner_bottom_right"))
+        updateCorners()
+        val cornersLayoutParams = Utils.makeWindowParams(
+            Utils.dpToPx(context, 2), -2, context,
+            preferSecondaryDisplay
+        )
+        cornersLayoutParams.gravity = Gravity.TOP or Gravity.END
+        windowManager.addView(topRightCorner, cornersLayoutParams)
+        cornersLayoutParams.gravity = Gravity.BOTTOM or Gravity.END
+        windowManager.addView(bottomRightCorner, cornersLayoutParams)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun createAppMenu() {
+        appMenu = LayoutInflater.from(ContextThemeWrapper(context, R.style.AppTheme_Dock))
+            .inflate(R.layout.apps_menu, null) as LinearLayout
+        searchEntry = appMenu!!.findViewById(R.id.search_entry)
+        searchEt = appMenu!!.findViewById(R.id.menu_et)
+        powerBtn = appMenu!!.findViewById(R.id.power_btn)
+        appsGv = appMenu!!.findViewById(R.id.menu_applist_lv)
+        appsGv.setHasFixedSize(true)
+        appsGv.layoutManager = GridLayoutManager(context, 5)
+        favoritesGv = appMenu!!.findViewById(R.id.fav_applist_lv)
+        favoritesGv.layoutManager = GridLayoutManager(context, 5)
+        searchLayout = appMenu!!.findViewById(R.id.search_layout)
+        searchTv = appMenu!!.findViewById(R.id.search_tv)
+        appsSeparator = appMenu!!.findViewById(R.id.apps_separator)
+        val avatarIv = appMenu!!.findViewById<ImageView>(R.id.avatar_iv)
+        powerBtn.setOnClickListener {
+            if (sharedPreferences.getBoolean("enable_power_menu", false)) {
+                if (powerMenuVisible) hidePowerMenu() else showPowerMenu()
+            } else performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+            hideAppMenu()
+        }
+        searchTv.setOnClickListener {
+            try {
+                launchApp(
+                    null, null,
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        ("https://www.google.com/search?q="
+                                + URLEncoder.encode(searchEt.text.toString(), "UTF-8")).toUri()
+                    )
+                )
+            } catch (e: UnsupportedEncodingException) {
+                throw RuntimeException(e)
+            }
+        }
+
+        searchEt.addTextChangedListener { text ->
+            if (text != null) {
+                val appAdapter = appsGv.adapter as AppAdapter
+                appAdapter.filter(text.toString())
+                if (text.length > 1) {
+                    searchLayout.visibility = View.VISIBLE
+                    searchTv.text =
+                        getString(R.string.search_for) + " \"" + text + "\" " + getString(R.string.on_google)
+                    toggleFavorites(false)
+                } else {
+                    searchLayout.visibility = View.GONE
+                    toggleFavorites(
+                        AppUtils.getPinnedApps(
+                            context,
+                            AppUtils.PINNED_LIST
+                        ).isNotEmpty()
+                    )
+                }
+            }
+        }
+
+        searchEt.setOnKeyListener { _, code, event ->
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (code == KeyEvent.KEYCODE_ENTER && searchEt.text.toString().length > 1) {
+                    try {
+                        launchApp(
+                            null, null,
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                ("https://www.google.com/search?q="
+                                        + URLEncoder.encode(
+                                    searchEt.text.toString(),
+                                    "UTF-8"
+                                )).toUri()
+                            )
+                        )
+                    } catch (e: UnsupportedEncodingException) {
+                        throw RuntimeException(e)
+                    }
+                    true
+                } else if (code == KeyEvent.KEYCODE_DPAD_DOWN)
+                    appsGv.requestFocus()
+            }
+            false
+        }
+
+        avatarIv.setOnClickListener {
+            if (AppUtils.isSystemApp(context, packageName))
+                launchApp(null, null, Intent("android.settings.USER_SETTINGS"))
+            else
+                launchApp(null, null, Intent(this, MainActivity::class.java))
+        }
+
+        updateAppMenu()
+
+        //TODO: Filter app button menu click only
+        appMenu!!.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_OUTSIDE
+                && (event.y < appMenu!!.measuredHeight || event.x > appMenu!!.measuredWidth)
+            ) {
+                hideAppMenu()
+            }
+            false
+        }
+    }
+
+    private fun restartUI() {
+        removeAllViews()
+        createViews()
+        updateBatteryBtn()
+        if (sharedPreferences.getBoolean("pin_dock", true))
+            pinDock()
+        else
+            Toast.makeText(context, R.string.start_message, Toast.LENGTH_LONG).show()
+    }
+
+    fun showFirstDockHideDialog(activationMethod: String) {
+        val dialog = DockDialog(context, true)
+        dialog.setTitle(R.string.dock_hidden)
+        val message =
+            if (activationMethod == "swipe") R.string.dock_hidden_message_swipe else R.string.dock_hidden_message_handle
+        dialog.setMessage(message)
+        dialog.setPositiveButton(R.string.close, null)
+        dialog.setCancelable(false)
+        dialog.show()
+        sharedPreferences.edit { putBoolean("first_hide", false) }
+    }
+
+    private fun updateWiFiStatus() {
+        val wifiIcon = AppCompatResources.getDrawable(this, R.drawable.ic_wifi_on)!!
+        val enabled = wifiManager.isWifiEnabled
+        if (quickSettingsPanelVisible) {
+            if (enabled) {
+                wifiIcon.setColorFilter(
+                    getMainColors(sharedPreferences, context)[0],
+                    PorterDuff.Mode.SRC_ATOP
+                )
+                ColorUtils.applyColor(wifiButton!!, getColor(R.color.action))
+            } else {
+                ColorUtils.applyMainColor(context, sharedPreferences, wifiButton!!)
+            }
+            wifiButton?.setImageDrawable(wifiIcon)
+            val wifiSsidTv = quickSettingsPanel!!.findViewById<TextView>(R.id.wifi_ssid_tv)
+            wifiManagerWrapper?.getConnectionInfo()?.let {
+                if (it.ssid.startsWith("<") && it.ssid.endsWith(">"))
+                    wifiSsidTv.isVisible = false
+                else {
+                    wifiSsidTv.isVisible = true
+                    wifiSsidTv.text = it.ssid.replace("\"", "")
+                }
+            }
+        }
+        wifiBtn.setImageResource(if (enabled) R.drawable.ic_wifi_on else R.drawable.ic_wifi_off)
+    }
+
+    private fun updateBluetoothStatus() {
+        val bluetoothIcon = AppCompatResources.getDrawable(this, R.drawable.ic_bluetooth)!!
+        val enabled = bluetoothManager.adapter?.isEnabled ?: false
+        if (quickSettingsPanelVisible) {
+            if (enabled) {
+                bluetoothIcon.setColorFilter(
+                    getMainColors(sharedPreferences, context)[0],
+                    PorterDuff.Mode.SRC_ATOP
+                )
+                ColorUtils.applyColor(bluetoothButton!!, getColor(R.color.action))
+            } else {
+                ColorUtils.applyMainColor(context, sharedPreferences, bluetoothButton!!)
+            }
+            bluetoothButton?.setImageDrawable(bluetoothIcon)
+        }
+        bluetoothBtn.setImageResource(if (enabled) R.drawable.ic_bluetooth else R.drawable.ic_bluetooth_off)
+    }
+
+    private fun removeAllViews() {
+        try {
+            dock?.let { windowManager.removeViewImmediate(it) }
+            dockHandle?.let { windowManager.removeViewImmediate(it) }
+            appMenu?.let { windowManager.removeViewImmediate(it) }
+            topRightCorner?.let { windowManager.removeViewImmediate(it) }
+            bottomRightCorner?.let { windowManager.removeViewImmediate(it) }
+            notificationLayout?.let { windowManager.removeViewImmediate(it.notificationLayout) }
+        } catch (_: Exception) {
+        }
+
+        dock = null
+        dockHandle = null
+        appMenu = null
+        topRightCorner = null
+        bottomRightCorner = null
+        notificationLayout = null
+    }
+
+    inner class HotCornersHoverListener(val key: String) : View.OnHoverListener {
+        override fun onHover(
+            v: View?,
+            event: MotionEvent
+        ): Boolean {
+            if (event.action == MotionEvent.ACTION_HOVER_ENTER) {
+                val handler = Handler(mainLooper)
+                handler.postDelayed({
+                    if (topRightCorner!!.isHovered)
+                        performNavAction(key)
+                }, sharedPreferences.getString("hot_corners_delay", "300")!!.toInt().toLong())
+            }
+            return false
+        }
+    }
+
+    private fun bindNotificationService() {
+        if (notificationBridge != null)
+            return
+        bindService(
+            Intent(
+                this,
+                NotificationService::class.java
+            ).setAction(ACTION_BIND_NOTIFICATION_SERVICE), notificationServiceConnection,
+            BIND_AUTO_CREATE
+        )
+    }
+
+    private val notificationServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(
+            p0: ComponentName?,
+            p1: IBinder?
+        ) {
+            notificationBridge = INotificationServiceBridge.Stub.asInterface(p1)
+            notificationBridge?.registerCallback(object : INotificationCallback.Stub() {
+                override fun onNotificationPosted(sbn: StatusBarNotification?) {
+                    if (quickSettingsPanelVisible)
+                        updateNotificationArea()
+                    updateNotificationCount()
+                    notificationLayout?.let {
+                        it.updateNotificationLayout(sbn!!)
+                        windowManager.updateViewLayout(
+                            it.notificationLayout,
+                            it.notificationLayoutParams
+                        )
+                    }
+                }
+
+                override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+                    if (quickSettingsPanelVisible)
+                        updateNotificationArea()
+                    updateNotificationCount()
+                }
+
+            })
+        }
+
+        override fun onServiceDisconnected(p0: ComponentName?) {
+            notificationBridge = null
+        }
+
+    }
+
+    override fun onNotificationClicked(sbn: StatusBarNotification, item: View) {
+        val notification = sbn.notification
+        if (notification.contentIntent != null) {
+            try {
+                notification.contentIntent.send()
+                if (sbn.isClearable)
+                    notificationBridge?.mCancelNotification(sbn.key)
+            } catch (_: CanceledException) {
+            }
+        }
+    }
+
+    override fun onNotificationLongClicked(notification: StatusBarNotification, item: View) {
+        item.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        val dialog = DockDialog(context, true)
+        dialog.setTitle(R.string.hide_notifications)
+        dialog.setMessage(R.string.hide_notification_panel)
+        dialog.setNegativeButton(R.string.cancel, null)
+        dialog.setPositiveButton(
+            R.string.hide
+        ) { dialog, which ->
+            val savedApps = sharedPreferences.getStringSet(
+                "ignored_notifications_panel",
+                setOf()
+            )!!
+            val ignoredApps = mutableSetOf<String>()
+            ignoredApps.addAll(savedApps)
+            ignoredApps.add(notification.packageName)
+            Toast.makeText(this, ignoredApps.toString(), Toast.LENGTH_LONG).show()
+            sharedPreferences.edit { putStringSet("ignored_notifications_panel", ignoredApps) }
+            Toast.makeText(
+                this@DockService,
+                R.string.silenced_notifications,
+                Toast.LENGTH_LONG
+            )
+                .show()
+        }
+        dialog.show()
+    }
+
+    override fun onNotificationCancelClicked(notification: StatusBarNotification, item: View) {
+        notificationBridge?.mCancelNotification(notification.key)
+    }
+
+    private fun updateNotificationCount() {
+        val count = notificationBridge?.notificationCount ?: 0
+        if (count > 0) {
+            notificationBtn.setBackgroundResource(R.drawable.circle)
+            notificationBtn.text = count.toString()
+        } else {
+            notificationBtn.setBackgroundResource(R.drawable.ic_expand_up_circle)
+            notificationBtn.text = ""
+        }
+    }
+
+    private fun showSettingsPermissionDialog() {
+        val dialog = DockDialog(context, true)
+        dialog.setTitle(R.string.missing_permission)
+        dialog.setMessage(R.string.write_settings_desc)
+        dialog.setNegativeButton(R.string.cancel, null)
+        dialog.setPositiveButton(
+            R.string.manage
+        ) { dialog, which ->
+            launchApp(
+                null, null, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData("package:${packageName}".toUri())
+            )
+        }
+        dialog.show()
+    }
+
+    private val wifiNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            CoroutineScope(Dispatchers.Main).launch {
+                if (quickSettingsPanelVisible)
+                    updateWiFiStatus()
+            }
+        }
+
+        override fun onLost(network: Network) {
+            CoroutineScope(Dispatchers.Main).launch {
+                if (quickSettingsPanelVisible)
+                    updateWiFiStatus()
+            }
+        }
+
+    }
+}
+```[cite: 2]
