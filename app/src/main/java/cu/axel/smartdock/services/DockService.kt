@@ -174,7 +174,7 @@ class DockService : AccessibilityService(), OnSharedPreferenceChangeListener, On
     private var powerMenu: LinearLayout? = null
     private var quickSettingsPanel: LinearLayout? = null
     private lateinit var searchEntry: LinearLayout
-    private lateinit var dockLayout: RelativeLayout
+    private lateinit var dockLayout: LinearLayout
     private lateinit var windowManager: WindowManager
     private lateinit var appsSeparator: View
     private var appMenuVisible = false
@@ -1473,16 +1473,10 @@ class DockService : AccessibilityService(), OnSharedPreferenceChangeListener, On
     }
 
     private fun placeRunningApps() {
-        val layoutParams = RelativeLayout.LayoutParams(
-            RelativeLayout.LayoutParams.MATCH_PARENT,
-            RelativeLayout.LayoutParams.WRAP_CONTENT
+        val layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
         )
-        if (sharedPreferences.getBoolean("center_running_apps", true)) {
-            layoutParams.addRule(RelativeLayout.CENTER_IN_PARENT)
-        } else {
-            layoutParams.addRule(RelativeLayout.END_OF, R.id.nav_panel)
-            layoutParams.addRule(RelativeLayout.START_OF, R.id.system_tray)
-        }
         tasksGv.layoutParams = layoutParams
     }
 
@@ -2223,7 +2217,12 @@ class DockService : AccessibilityService(), OnSharedPreferenceChangeListener, On
         dockHeight =
             Utils.dpToPx(context, sharedPreferences.getString("dock_height", "56")!!.toInt())
         dockLayoutParams =
-            Utils.makeWindowParams(-1, dockHeight, context, preferSecondaryDisplay)
+            Utils.makeWindowParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                dockHeight,
+                context,
+                preferSecondaryDisplay
+            )
         dockLayoutParams.screenOrientation =
             if (sharedPreferences.getBoolean("lock_landscape", false))
                 ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -2238,7 +2237,7 @@ class DockService : AccessibilityService(), OnSharedPreferenceChangeListener, On
         loadPinnedApps()
         placeRunningApps()
 
-        dockLayoutParams.gravity = Gravity.BOTTOM or Gravity.START
+        dockLayoutParams.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         windowManager.addView(dock, dockLayoutParams)
 
         //Dock handle
